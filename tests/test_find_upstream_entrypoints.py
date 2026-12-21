@@ -143,7 +143,7 @@ def test_find_upstream_entrypoints_returns_all_four_signals(neo4j_driver, trust_
 
 def test_find_upstream_entrypoints_depth_limit_blocks_far_entries(neo4j_driver, trust_path_chain):
     """With max_depth=2, no entry is reachable (all are 4 hops). Empty result is
-    a meaningful negative signal."""
+    absence of evidence on this synthetic dense graph, not a tool error."""
     seed_qn = trust_path_chain["qns"]["seed"]
     rows = run_query(
         render_cypher("find_upstream_entrypoints", DEPTH=2),
@@ -201,6 +201,7 @@ def test_fetch_callgraph_text_empty_trust_path_when_no_entries(neo4j_driver, tru
         marked_qn, depth=5,
     )
     assert "=== TRUST PATH" in text
+    assert "=== GRAPH COVERAGE" in text
     assert "no upstream entry reached" in text, (
         "empty-state message missing; rendered text:\n" + text
     )

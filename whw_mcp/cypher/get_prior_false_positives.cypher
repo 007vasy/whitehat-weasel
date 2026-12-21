@@ -1,6 +1,6 @@
 // Vector search the FalsePositive embedding index. Same semantics as find_similar_findings
-// but against :FalsePositive nodes — agents use this to drop hypotheses that match
-// previously-judged FPs at cosine >= ~0.88.
+// but against :FalsePositive nodes. A cosine >= ~0.88 hit is a candidate match; the
+// caller must still compare context before dropping a hypothesis.
 CALL db.index.vector.queryNodes('fp_embedding', $k, $embedding) YIELD node, score
 WHERE score >= $min_cosine
   AND ($repo_id  IS NULL OR node.repo_id = $repo_id)
