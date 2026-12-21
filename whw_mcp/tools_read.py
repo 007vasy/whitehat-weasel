@@ -161,9 +161,10 @@ def register_read_tools(mcp: FastMCP) -> None:
         min_cosine: Annotated[float, Field(ge=-1.0, le=1.0)] = 0.88,
         eval_commit_ts: str | None = None,
     ) -> list[dict]:
-        """Vector-search prior :FalsePositive nodes. If any match at high cosine, the
-        agent should DROP the hypothesis. Threshold defaults stricter (0.88) than
-        find_similar_findings since FP suppression is high-impact.
+        """Vector-search prior :FalsePositive nodes. A high-cosine hit (default 0.88)
+        is a candidate same-root-cause match: the caller must compare context
+        (function, span, guards, callers) and justify any drop. Cosine proximity
+        alone is not sufficient to discard a hypothesis.
         """
         v = embed(summary_text)
         if _is_zero_vector(v):
@@ -208,9 +209,10 @@ def register_read_tools(mcp: FastMCP) -> None:
         """Walk CALLS backward from `qualified_name` until hitting a function that looks
         like an untrusted entry (entrypoint_kind set, or trust_level='UNTRUSTED', or a
         name matching a handler/route/webhook/fuzzer shape). Returns shortest path per
-        entry, ordered by hop count. Empty list means the target is not reachable from
-        any flagged entry within `max_depth` hops — that's a meaningful negative
-        signal, not an error.
+        entry, ordered by hop count. An empty list means no flagged entry was reached
+        on the static CALLS graph within `max_depth` hops. That is absence of evidence:
+        when Function→Function CALLS coverage is sparse, emptiness is not a negative
+        security signal.
         """
         rows = run_query(
             render_cypher("find_upstream_entrypoints", DEPTH=max_depth),

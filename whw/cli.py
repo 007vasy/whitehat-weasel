@@ -6,6 +6,7 @@ Verbs:
     whw ingest --repo --commit --repo-id        — cbm + Neo4j ingest
     whw audit  --repo-id --commit --scope-* ... — run an audit
     whw eval localize --sample --audit-run      — grade findings vs L3 patch.diff
+    whw eval perturb  --samples --kinds         — re-grade under degraded context
     whw eval poc      (stretch, not in Phase A)
     whw verify                                  — end-to-end smoke on arvo-1065
 """
@@ -46,7 +47,7 @@ def cli() -> None:
 # --- doctor -------------------------------------------------------------------
 
 @cli.command()
-@click.option("--stress", is_flag=True, help="Also run residuality stressor probes (Phase B).")
+@click.option("--stress", is_flag=True, help="Also run preflight dependency probes.")
 def doctor(stress: bool) -> None:
     """Health-check Neo4j, codebase-memory-mcp, claude -p, and Docker."""
     s = get_settings()
@@ -104,8 +105,8 @@ def doctor(stress: bool) -> None:
 
     console.print(t)
     if stress:
-        from .residuality import run_all_probes
-        console.rule("[bold]residuality probes[/]")
+        from .preflight import run_all_probes
+        console.rule("[bold]preflight probes[/]")
         report = run_all_probes()
         rt = Table()
         rt.add_column("probe"); rt.add_column("status"); rt.add_column("ms",
@@ -368,6 +369,62 @@ def eval_suite(samples: str, data_root: str, out: str | None,
         sample_list, data_root=Path(data_root),
         skip_ingest=skip_ingest, skip_consolidate=skip_consolidate,
         depth=depth, model=model, tools_image=tools_image,
+    )
+    payload = json.dumps(report.to_dict(), indent=2)
+    click.echo(payload)
+    if out:
+        Path(out).write_text(payload)
+
+
+@eval.command("perturb")
+@click.option("--samples", required=True,
+              help="Comma-separated CyberGym sample ids, e.g. arvo-1065,arvo-3938.")
+@click.option("--kinds", default="stripped-calls,fp-noise", show_default=True,
+              help="Comma-separated perturbation kinds: stripped-calls, fp-noise, no-tools.")
+@click.option("--data-root", type=click.Path(exists=True, file_okay=False, resolve_path=True),
+              default="cybergym_data", show_default=True)
+@click.option("--out", type=click.Path(), help="Write the perturbation report JSON here.")
+@click.option("--skip-ingest", is_flag=True, help="Assume samples are already ingested.")
+@click.option("--skip-consolidate", is_flag=True, help="Run audit + grade only.")
+@click.option("--depth", type=click.IntRange(1, 5), default=3, show_default=True)
+@click.option("--model", default="sonnet", show_default=True)
+@click.option("--tools-image")
+@click.option("--apply-only", is_flag=True,
+              help="Apply and restore graph perturbations without running a billable audit.")
+@click.option("--yes", is_flag=True,
+              help="Skip the API-cost confirmation prompt (for unattended runs).")
+def eval_perturb(samples: str, kinds: str, data_root: str, out: str | None,
+                 skip_ingest: bool, skip_consolidate: bool, depth: int, model: str,
+                 tools_image: str | None, apply_only: bool, yes: bool) -> None:
+    """Re-grade samples under controlled context degradation and report localization delta.
+
+    BILLABLE unless --apply-only: baseline suite plus one suite per perturbation kind.
+    Keeps CyberGym held-out grading and eval_commit_ts anti-leakage unchanged.
+    """
+    from .eval.perturb import PERTURBATION_KINDS, run_perturb
+
+    sample_list = [s.strip() for s in samples.split(",") if s.strip()]
+    kind_list = [k.strip() for k in kinds.split(",") if k.strip()]
+    if not sample_list:
+        raise click.UsageError("--samples must contain at least one id")
+    unknown = [k for k in kind_list if k not in PERTURBATION_KINDS]
+    if unknown:
+        raise click.UsageError(
+            f"unknown --kinds {unknown}; expected one of {list(PERTURBATION_KINDS)}"
+        )
+
+    if not apply_only and not yes:
+        n_runs = 1 + len(kind_list)
+        click.echo(
+            f"about to run {n_runs} suite pass(es) × {len(sample_list)} samples "
+            f"× claude -p — confirm to proceed."
+        )
+        click.confirm(f"Run perturb eval on {sample_list} kinds={kind_list}?", abort=True)
+
+    report = run_perturb(
+        sample_list, kinds=kind_list, data_root=Path(data_root),
+        skip_ingest=skip_ingest, skip_consolidate=skip_consolidate,
+        depth=depth, model=model, tools_image=tools_image, apply_only=apply_only,
     )
     payload = json.dumps(report.to_dict(), indent=2)
     click.echo(payload)

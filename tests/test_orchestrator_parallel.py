@@ -59,9 +59,6 @@ def test_token_bucket_rejects_invalid_rate():
 
 # ---------- write_sentinel_finding integration -------------------------------
 
-pytestmark_integration = pytest.mark.integration
-
-
 @pytest.mark.integration
 def test_write_sentinel_finding_creates_agent_failed(
     arvo_1065_ingested, neo4j_driver, cleanup_neo4j_run,

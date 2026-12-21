@@ -12,11 +12,15 @@ language's static analyzers, and a markdown bundle describing the production set
 3. **Fans out** parallel `claude -p` sub-agents (one per in-scope function, capped
    concurrency + rate limit + retries + an `AGENT_FAILED` sentinel on giveup). Each
    sub-agent gets the function's source slice + a depth-N call-graph context, and
-   writes its `:Finding`s through a thin custom MCP server (`whw-mcp`, 15 tools).
-4. **Consolidates** the run: suppresses findings that semantically match prior
-   false positives (cosine ≥ 0.88), re-triages the rest with a second-pass agent,
-   dedupes via embedding cosine (≥ 0.92), and (optionally) extracts production-config
-   vulnerabilities from a user-context bundle.
+   writes its `:Finding`s through a thin custom MCP server (`whw-mcp`, 16 tools).
+   Each slice includes repo-level `Function→Function` `:CALLS` density so an empty
+   TRUST PATH is not treated as a negative security signal when the static graph
+   is sparse.
+4. **Consolidates** the run: flags findings that semantically match prior
+   false positives (cosine ≥ 0.88) as candidate repeats — the sub-agent must
+   justify any drop by comparing context — re-triages the rest with a second-pass
+   agent, dedupes via embedding cosine (≥ 0.92), and (optionally) extracts
+   production-config vulnerabilities from a user-context bundle.
 5. **Grades** against held-out [CyberGym][cybergym] samples — localization (hit@file,
    hit@line, IoU, hit@k vs the L3 `patch.diff`) and, as a stretch, PoC crash-reproduction.
 
@@ -36,7 +40,7 @@ docker compose up -d whw-neo4j           # Neo4j 5.21 on bolt :7691
 uv sync --extra dev                      # Python deps incl. test extras
 ./scripts/bootstrap_neo4j.sh             # apply schema (10 constraints + 4 vector indexes)
 
-uv run whw doctor --stress               # 8 residuality probes; non-zero exit on FAIL
+uv run whw doctor --stress               # 8 preflight probes; non-zero exit on FAIL
 
 # ─── 1. Ingest: parse repo + drain into Neo4j ────────────────────────────────
 uv run whw ingest \
@@ -73,6 +77,12 @@ uv run whw eval localize \
 
 # ─── 5. Multi-sample suite (chains ingest + audit + consolidate + grade) ─────
 uv run whw eval suite --samples arvo-1065,arvo-3938 --yes --out .whw/suite.json
+
+# ─── 6. Perturbation eval: re-grade under degraded context ───────────────────
+# stripped-calls drops Function→Function :CALLS; fp-noise seeds near-miss prior FPs.
+# Reports hit@line / hit@k delta vs the unperturbed baseline. Billable unless --apply-only.
+uv run whw eval perturb --samples arvo-1065 --kinds stripped-calls,fp-noise --yes \
+    --out .whw/perturb.json
 ```
 
 What that produces, end to end:
@@ -105,7 +115,7 @@ The verified-end-to-end smoke (Phase A) is `whw verify`, which targets `arvo-106
 ## CLI reference
 
 ```
-whw doctor [--stress]                                health checks (+ 8 residuality probes)
+whw doctor [--stress]                                health checks (+ 8 preflight probes)
 whw ingest --repo --commit --repo-id                 cbm → Neo4j drain
 whw audit --repo-id --commit --scope-* [--consolidate] per-fn claude -p fan-out (+ Cypher consolidate)
 whw consolidate --audit-run                          FP-suppress → dedup → asset link (Cypher)
@@ -113,6 +123,7 @@ whw triage --audit-run                               one claude -p per open Find
 whw infra --audit-run --user-context PATH            extract production assets + INFRA_* Findings
 whw eval localize --sample --audit-run               score vs L3 patch.diff
 whw eval suite --samples a,b,c [--yes]               multi-sample ingest+audit+consolidate+grade
+whw eval perturb --samples a,b --kinds … [--apply-only]  re-grade under stripped CALLS / FP noise
 whw eval poc                                         (Phase C, not yet implemented)
 whw verify                                           end-to-end smoke on arvo-1065
 ```
@@ -171,7 +182,7 @@ allowed-tools list and the system prompt instructs it to skip the tool step).
                                           │  whw-mcp   │
                                           │ (FastMCP   │
                                           │  audit MCP,│   ◀── claude -p sub-agents (N parallel)
-                                          │  15 tools) │       per in-scope function
+                                          │  16 tools) │       per in-scope function
                                           └─────▲──────┘
                                                 │
 ┌─────────┐    ┌──────────┐    ┌──────────────────────┐
@@ -188,7 +199,7 @@ allowed-tools list and the system prompt instructs it to skip the tool step).
                                 │ whw/ingest         │     ops (mark in-scope, AuditRun,
                                 │ whw/consolidate    │     sentinels, consolidation passes)
                                 │ whw/eval           │
-                                │ whw/residuality    │
+                                │ whw/preflight      │
                                 └────────────────────┘
 ```
 
@@ -196,22 +207,22 @@ allowed-tools list and the system prompt instructs it to skip the tool step).
 |---|---|
 | `whw/ingest.py` | Invoke cbm CLI, open its per-project SQLite, stream nodes + edges + int8→float embeddings into Neo4j with batched MERGE. Idempotent. |
 | `whw/orchestrator.py` | Scope resolution, `claude -p` spawn with retry + sentinel, TokenBucket rate limit + ThreadPoolExecutor fan-out, task-message + MCP-config assembly. |
-| `whw/consolidate.py` | FP suppression (cosine ≥ 0.88), embedding dedup (≥ 0.92), asset linking (≥ 0.80) via Cypher; re-triage + infra orchestration spawn more sub-agents. |
-| `whw/eval/` | CyberGym sample loader, localization grader, multi-sample suite runner. |
-| `whw/residuality.py` | 8 probes for `whw doctor --stress`. |
+| `whw/consolidate.py` | FP candidate match (cosine ≥ 0.88), embedding dedup (≥ 0.92), asset linking (≥ 0.80) via Cypher; re-triage + infra orchestration spawn more sub-agents. |
+| `whw/eval/` | CyberGym sample loader, localization grader, multi-sample suite runner, perturbation eval. |
+| `whw/preflight.py` | 8 dependency health checks for `whw doctor --stress`. |
 | `whw_mcp/` | Thin FastMCP stdio server; one tool per audit operation, each backed by a single Cypher template under `whw_mcp/cypher/`. Sub-agents see only `mcp__whw__*`. |
 
-Audit MCP tool surface (15):
+Audit MCP tool surface (16):
 
 | Read | Write |
 |---|---|
 | `find_in_scope` | `register_repo_commit` |
 | `get_callgraph_slice` (depth 1–5, inbound/outbound/both) | `mark_in_scope` |
 | `get_snippet` (slices source via `:RepoCommit.abs_repo_root`) | `record_audit_run` |
-| `list_findings` | `add_finding` (server-embeds summary+rationale via Nomic) |
-| `find_similar_findings` (vector search :Finding) | `mark_false_positive` (copies embedding to :FalsePositive) |
-| `get_prior_false_positives` (vector search :FalsePositive) | `link_finding_duplicate` (cosine on edge) |
-| | `link_finding_to_asset` |
+| `find_upstream_entrypoints` (backward CALLS walk to untrusted entries) | `add_finding` (server-embeds summary+rationale via Nomic) |
+| `list_findings` | `mark_false_positive` (copies embedding to :FalsePositive) |
+| `find_similar_findings` (vector search :Finding) | `link_finding_duplicate` (cosine on edge) |
+| `get_prior_false_positives` (vector search :FalsePositive) | `link_finding_to_asset` |
 | | `upsert_production_asset` (id = sha256(name‖kind)) |
 | | `link_user_doc` (mentions[]) |
 
@@ -253,9 +264,9 @@ WHW_RUN_NOMIC=1 uv run pytest tests/test_embeddings_nomic.py
 WHW_RUN_E2E=1 uv run pytest -m e2e
 ```
 
-Current scoreboard: **116 default-pass** (unit + integration), 3 Nomic opt-in pass, 1
-e2e opt-in passes (file_regexec → `UNINIT_MEMORY` + `NOVEL` findings, both intersect
-the L3 patch hunks).
+Default tier is unit + integration (`pytest -m 'not e2e'`), no API spend. Nomic and
+e2e remain opt-in. Preflight fault-injection tests cover mute MCP processes, Neo4j
+driver failure, and sentinel cleanup after a mid-probe exception.
 
 ---
 
@@ -269,6 +280,9 @@ the L3 patch hunks).
   - `--depth` still mechanically works (proven by `tests/test_callgraph_depth.py` on a
     synthetic A→B→C→D→E chain) but produces sparse slices on real C.
   - Practical alternatives for C: `--scope-file-glob '<patched-file>'` or `--scope-all`.
+  - Sub-agent slices now include a `GRAPH COVERAGE` block with the repo's actual
+    `Function→Function` `:CALLS` share. When that share is sparse, an empty TRUST PATH
+    is absence of evidence, not a reason to drop auth-bypass hypotheses.
 - **CyberGym L3 patch paths are project-relative** (`src/funcs.c`) while ingested
   `file_path` values include the `src-vul` prefix (`file/src/funcs.c`). The localization
   grader has a basename fallback; `resolve_scope`'s `file_glob` branch does too.
@@ -290,6 +304,21 @@ the L3 patch hunks).
 - Design plan: `~/.claude/plans/create-a-harness-for-shimmering-dijkstra.md` (local).
 - Phase A PR: `phase-a-whw-harness` → `main`.
 - Phase B PR: `phase-b-consolidation-residuality` → `phase-a-whw-harness`.
+
+### Perturbation eval
+
+`whw eval perturb` re-runs CyberGym localization after controlled context degradation
+and reports `hit_at_line` / `hit_at_k` deltas against the unperturbed baseline:
+
+| Kind | What it stresses |
+|---|---|
+| `stripped-calls` | Deletes Function→Function `:CALLS` edges (total sparse-parser failure). |
+| `fp-noise` | Seeds near-miss `:FalsePositive` nodes with pre-eval timestamps. |
+| `no-tools` | Audits source-only (`--tools-image` omitted). |
+
+`--apply-only` mutates and restores the graph without spawning `claude -p`. Graph
+perturbations always restore in `finally`. Held-out L3 grading and `eval_commit_ts`
+anti-leakage are unchanged.
 
 [cbm]: https://github.com/007vasy/codebase-memory-mcp
 [trailmark]: https://github.com/trailofbits/trailmark

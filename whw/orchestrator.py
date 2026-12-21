@@ -395,11 +395,94 @@ def finalize_audit_run(driver: Driver, run_id: str, status: str, n_findings: int
         """, id=run_id, status=status, n=n_findings)
 
 
+# Below this Function→Function share of all :CALLS edges, graph absence is treated
+# as parser blindness rather than a reachability fact. C samples commonly land
+# near ~4% Function→Function (the rest attributed to Module).
+SPARSE_FN_FN_SHARE = 0.25
+
+
+@dataclass(frozen=True)
+class CallsCoverage:
+    """Repo-level :CALLS edge density, used to tell the sub-agent how far to trust
+    an empty TRUST PATH or empty caller/callee lists."""
+    n_calls_total: int
+    n_fn_fn: int
+    n_module_fn: int
+    n_file_fn: int
+    n_other: int
+    n_functions: int
+
+    @property
+    def fn_fn_share(self) -> float:
+        if self.n_calls_total <= 0:
+            return 0.0
+        return self.n_fn_fn / self.n_calls_total
+
+    @property
+    def sparse(self) -> bool:
+        if self.n_functions <= 0:
+            return True
+        if self.n_calls_total <= 0 or self.n_fn_fn <= 0:
+            return True
+        return self.fn_fn_share < SPARSE_FN_FN_SHARE
+
+    def render(self) -> str:
+        share_pct = 100.0 * self.fn_fn_share
+        density = "SPARSE" if self.sparse else "DENSE"
+        trust = (
+            "do NOT treat an empty TRUST PATH or empty caller list as a negative "
+            "security signal — the parser likely missed Function→Function edges"
+            if self.sparse
+            else "empty TRUST PATH is still absence of evidence, but Function→Function "
+                 "coverage is high enough that emptiness is more informative"
+        )
+        return (
+            "=== GRAPH COVERAGE (:CALLS edge density for this repo/commit) ===\n"
+            f"  Function→Function :CALLS: {self.n_fn_fn} / {self.n_calls_total} "
+            f"({share_pct:.1f}%)\n"
+            f"  Module→Function   :CALLS: {self.n_module_fn}\n"
+            f"  File→Function     :CALLS: {self.n_file_fn}\n"
+            f"  other             :CALLS: {self.n_other}\n"
+            f"  Function nodes: {self.n_functions}\n"
+            f"  density: {density} (sparse if Function→Function share < "
+            f"{int(SPARSE_FN_FN_SHARE * 100)}% or no Function→Function edges)\n"
+            f"  trust: {trust}"
+        )
+
+
+def measure_calls_coverage(driver: Driver, repo_id: str, commit: str) -> CallsCoverage:
+    """Count :CALLS edges by endpoint label so slices can surface graph trust."""
+    s = get_settings()
+    with driver.session(database=s.neo4j_database) as session:
+        row = session.run("""
+            MATCH (a {repo_id:$repo_id, commit:$commit})-[r:CALLS]->(b {repo_id:$repo_id, commit:$commit})
+            RETURN count(r) AS total,
+                   sum(CASE WHEN a:Function AND b:Function THEN 1 ELSE 0 END) AS fn_fn,
+                   sum(CASE WHEN a:Module AND b:Function THEN 1 ELSE 0 END) AS module_fn,
+                   sum(CASE WHEN a:File AND b:Function THEN 1 ELSE 0 END) AS file_fn
+        """, repo_id=repo_id, commit=commit).single()
+        n_fn = session.run("""
+            MATCH (f:Function {repo_id:$repo_id, commit:$commit})
+            RETURN count(f) AS c
+        """, repo_id=repo_id, commit=commit).single()
+    total = int(row["total"] or 0) if row else 0
+    fn_fn = int(row["fn_fn"] or 0) if row else 0
+    module_fn = int(row["module_fn"] or 0) if row else 0
+    file_fn = int(row["file_fn"] or 0) if row else 0
+    other = max(0, total - fn_fn - module_fn - file_fn)
+    n_functions = int(n_fn["c"] or 0) if n_fn else 0
+    return CallsCoverage(
+        n_calls_total=total, n_fn_fn=fn_fn, n_module_fn=module_fn,
+        n_file_fn=file_fn, n_other=other, n_functions=n_functions,
+    )
+
+
 def fetch_callgraph_text(driver: Driver, repo_id: str, commit: str,
                          seed_qn: str, depth: int) -> str:
     """Render a tiny human-readable call-graph slice for the sub-agent prompt.
 
-    Contains four sections:
+    Contains five sections:
+      GRAPH COVERAGE — repo-level Function→Function vs Module→Function :CALLS density
       CALLERS  — direct Function→Function inbound up to `depth` hops
       CALLEES  — direct Function→Function outbound up to `depth` hops
       TRUST PATH — backward walk from the seed to flagged untrusted entry points
@@ -412,7 +495,8 @@ def fetch_callgraph_text(driver: Driver, repo_id: str, commit: str,
     """
     depth = max(1, min(5, depth))
     s = get_settings()
-    lines: list[str] = []
+    coverage = measure_calls_coverage(driver, repo_id, commit)
+    lines: list[str] = [coverage.render(), ""]
     with driver.session(database=s.neo4j_database) as session:
         callees = list(session.run(f"""
             MATCH (seed:Function {{qualified_name:$qn, repo_id:$repo_id, commit:$commit}})
@@ -513,10 +597,18 @@ def fetch_callgraph_text(driver: Driver, repo_id: str, commit: str,
             "the entry and this function, the function inherits that untrusted reach.)"
         )
     else:
-        lines.append(
-            "  (no upstream entry reached within depth — function is not transitively "
-            "called by any handler/route/webhook/fuzzer-shaped function at this depth)"
-        )
+        if coverage.sparse:
+            lines.append(
+                "  (no upstream entry reached on the static CALLS graph within depth. "
+                "GRAPH COVERAGE is SPARSE — this emptiness is NOT a negative security "
+                "signal. Reason from source, surfaced callers, and Module/File fallbacks.)"
+            )
+        else:
+            lines.append(
+                "  (no upstream entry reached within depth on a DENSE Function→Function "
+                "CALLS graph. This is absence of evidence, not proof the function is "
+                "unreachable from untrusted input.)"
+            )
 
     lines.append("")
     lines.append("=== USAGE / WRITES (sparse cbm edges touching this function) ===")
